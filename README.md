@@ -5,30 +5,20 @@
 ![I/O](https://img.shields.io/badge/I%2FO-epoll%20%28LT%29-green.svg)
 ![Protocol](https://img.shields.io/badge/Protocol-HTTP%2F1.1-orange.svg)
 
-**CppServer** 是一个使用 C++17 编写、零第三方运行时依赖的 Linux 非阻塞 **HTTP/1.1 服务器**。服务端以单线程 **LT epoll** 事件循环驱动显式连接状态机（`Receiving` / `Sending` / `Draining`），通过 `signalfd` 将优雅退出纳入同一事件路径，并配套独立后台线程的异步滚动日志与链接期故障注入验收套件。
+**CppServer** 是一个约 3,300 行代码、零第三方运行时依赖的 Linux 非阻塞 **HTTP/1.1 服务器**（C++17）。服务端以单线程 **LT epoll** 事件循环驱动显式连接状态机（`Receiving` / `Sending` / `Draining`），通过 `signalfd` 将优雅退出纳入同一事件路径，并内置独立后台线程的异步滚动日志与链接期故障注入验收套件。
 
 ---
 
-## 背景与设计目标
+## 核心特性与验收结果
 
-在构建轻量 Linux 网络服务时，常见实现通常在两类权衡之间取舍：
+- **显式非阻塞状态机与有界 `Draining`**：每条连接基于 `steady_clock` 期限与三态机推进，完整处理分段请求头、部分发送、30s 收发空闲与 60s 固定请求头期限；响应发完后先 `shutdown(SHUT_WR)` 再在 100ms / 1s / 64 KiB 预算内清理残留输入，尽量避免提前触发 TCP RST 截断响应。
+- **`accept` 错误分层退避与连接容量保护**：区分瞬态网络错误、资源耗尽（`EMFILE` / `ENFILE` / `ENOBUFS` / `ENOMEM`）与致命错误，在资源不足或连续可恢复错误达 32 次时暂停监听 1 秒保护存量连接；受管理连接上限 1024，超额连接在登记前即刻关闭并限频告警。
+- **确定性优雅退出与脱敏异步日志**：`signalfd` 将 `SIGINT` / `SIGTERM` 统一进事件循环，在一次性 5 秒窗口内收尾已有连接并释放全部 fd；请求日志剥离查询参数与请求头字段值（不落盘 `Authorization`、`Cookie` 等），`localtime_r` 失败自动以 `[time-unavailable]` 占位，磁盘异常自动回退 `stderr`。
+- **全量 16 组自动化验收通过**（2026-11-16 回归快照，`full_acceptance=true`，详见 [tests/ACCEPT_BACKOFF_BASELINE.md](tests/ACCEPT_BACKOFF_BASELINE.md)）：覆盖 **122 项**原始 HTTP 字节用例、**39 项** `accept` 退避与恢复检查（含子进程 `RLIMIT_NOFILE=64` 真实耗尽恢复）、**14 项**非阻塞收发与 `epoll` 状态机检查、**8 项**致命错误 fd 泄漏验证、**3 项**日志时间降级检查，以及 1024 满额拒绝、真实 30s / 60s 超时与真实信号退出。常规检查全程开启 `_GLIBCXX_ASSERTIONS` 与 UBSan（真实 fd 耗尽专项另采用独立 Release + assertions 构建），无编译警告与运行时诊断。
 
-- **每连接一线程的阻塞模型**：代码直观，但在大量慢速或空闲连接下线程栈与上下文切换开销会迅速放大，连接超时、背压与优雅停机难以在同一控制面精确收口。
-- **重型网络框架与全功能服务器（如 Boost.Asio、Nginx）**：抽象层级深、外部依赖多，底层的短读短写、`accept` 资源耗尽退避、半关闭清理（Draining）以及信号退出边界往往被框架屏蔽，不便于直接观测和针对性故障注入。
+### 本机短连接性能基线
 
-**CppServer** 用约 3,300 行完全自包含的 C++17 核心代码，在**零外部运行时依赖**（仅依赖 Linux 系统调用与 POSIX 线程库）的前提下聚焦三个工程目标：
-
-1. **显式可控的连接生命周期**：基于 `steady_clock` 期限与三态有限状态机推进每次收发，完整处理分段请求头、部分发送、发送背压超时与有界 `Draining`。
-2. **过载与异常下的确定性退避及优雅停机**：对 `accept` 错误分层分类并在资源耗尽或连续异常时暂停监听以保护存量连接；通过 `signalfd` 保证 `SIGINT` / `SIGTERM` 在有界等待窗口内收尾并释放全部文件描述符。
-3. **全路径可复现验证**：结合真实回环网络、`_GLIBCXX_ASSERTIONS` + UBSan、链接期 `--wrap` 系统调用故障注入与子进程真实 `RLIMIT_NOFILE` 耗尽，将边缘错误处理固化为一条命令可重复执行的回归套件。
-
----
-
-## 实际效果
-
-- **全量 16 组自动化验收通过**（2026-11-16 回归快照，`full_acceptance=true`，详见 [tests/ACCEPT_BACKOFF_BASELINE.md](tests/ACCEPT_BACKOFF_BASELINE.md)）：覆盖 **122 项**原始 HTTP 字节用例、**39 项** `accept` 错误分类与退避恢复专项（含子进程 `RLIMIT_NOFILE=64` 真实耗尽并恢复）、**14 项**非阻塞收发与 `epoll` 状态切换检查、**8 项**致命错误 fd 泄漏验证、**3 项**日志时间降级检查，以及 1024 满额容量拒绝、真实 30s / 60s 期限超时与 `SIGINT` / `SIGTERM` 优雅退出。常规检查全程开启 `_GLIBCXX_ASSERTIONS` 与 UBSan（真实 fd 耗尽专项另采用独立 Release + assertions 构建），无编译警告与运行时诊断。
-- **脱敏且可降级的异步日志**：正常请求日志剥离查询参数与请求头字段值（不落盘 `Authorization`、`Cookie` 等敏感字段）；`localtime_r` 失败时以 `[time-unavailable]` 占位并保留日志正文；磁盘写入或滚动失败时自动回退至 `stderr`。
-- **本机短连接性能基线**（2026-11-15 快照，WSL2 Linux 6.6，AMD Ryzen 9 7940HX，`g++ 11.4.0` Release 构建，保留生产 `INFO` 异步文件日志、`listen` backlog=5 与单请求短连接策略；详见 [tests/RECOVERY_BASELINE.md](tests/RECOVERY_BASELINE.md) 与 [原始报告](tests/reports/epoll-performance-2026-11-15.json)）：
+测试环境与口径：2026-11-15 快照，WSL2 Linux 6.6，AMD Ryzen 9 7940HX，`g++ 11.4.0` Release 构建，保留生产 `INFO` 异步文件日志、`listen` backlog=5 与单请求短连接策略（详见 [tests/RECOVERY_BASELINE.md](tests/RECOVERY_BASELINE.md) 与 [原始报告](tests/reports/epoll-performance-2026-11-15.json)）：
 
 | 测试场景 | 并发连接数 | 两次成功 QPS 范围 | P50 延迟范围 | P99 延迟范围 | 峰值 RSS / 备注 |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -92,9 +82,9 @@ flowchart TB
 - **消除异步信号重入风险**：`main()` 在初始化日志线程之前调用 `pthread_sigmask` 屏蔽 `SIGINT` 与 `SIGTERM`（后台日志线程自动继承掩码），随后创建非阻塞 `signalfd` 并注册进同一个 `epoll`。
 - **有界等待与确定性收尾**：读取到退出信号后，事件循环立即移除监听登记停止接入新连接（若已处于 `accept` 暂停态则不重复 `DEL` 且不再恢复），并设定一次性 **5 秒**退出期限（重复信号不延长）。等待期间继续推进已有连接，清空即提前收尾，超时则记录剩余数量并主动关闭；最终释放监听、epoll 与信号 fd，并在退出前经 `Logger` 析构等待后台线程刷完剩余队列。
 
-### 4. 严格 HTTP/1.x 校验、异步滚动日志与链接期故障注入
+### 4. 严格 HTTP/1.x 校验与无侵入链接期故障注入
 - **协议校验与路由**：流式累积请求头至 `\r\n\r\n`，校验方法 token、原始目标字符与百分号编码，支持普通路径、`http` 绝对 URI、`CONNECT` 主机端口与 `OPTIONS *`；校验 `Host` 数量与格式（含方括号 IPv6）、`Content-Length` 与 `Transfer-Encoding` 语法及冲突，准确返回 `400` / `404` / `405`（附 `Allow: GET`） / `408` / `413` / `414` / `431` / `501` / `505`，并生成英文 UTC `Date`、`Content-Length` 与 `Connection: close`。
-- **无侵入故障注入验证**：生产默认构建仅链接 `main` 与 `logger`；验收构建通过 `CPPSERVER_BUILD_EPOLL_TEST_TOOLS=ON` 与 `-Wl,--wrap=*` 链接期包装 `accept`、`recv`、`send`、`epoll_ctl`、`epoll_wait`、`close` 与 `localtime_r`，在不污染生产主路径的前提下精确验证各类系统调用失败分支。
+- **链接期故障注入验证**：生产默认构建仅链接 `main` 与 `logger`；验收构建通过 `CPPSERVER_BUILD_EPOLL_TEST_TOOLS=ON` 与 `-Wl,--wrap=*` 链接期包装 `accept`、`recv`、`send`、`epoll_ctl`、`epoll_wait`、`close` 与 `localtime_r`，在不污染生产主路径的前提下精确验证各类系统调用失败分支。
 
 <details>
 <summary>展开查看：默认配置参数与核心模块速查</summary>
@@ -202,9 +192,7 @@ python3 tests/run_epoll_benchmark.py --report tests/reports/epoll-performance-la
 
 ---
 
-## 当前边界与非目标
-
-为了保持网络内核清晰、状态边界可验证，当前版本刻意限定了如下范围：
+## 限制与非目标
 
 - **HTTP 协议子集**：聚焦短连接 `GET` 文本服务与严格请求头校验，暂不支持非零长度请求正文、chunked 正文解码、成功语义的 `HEAD`、HTTP/1.1 Keep-Alive、Pipelining、静态文件服务与 TLS。
 - **单线程事件循环与硬编码配置**：网络收发运行在单线程 LT `epoll` 循环中（未启用 ET 模式，也未接入线程池分发耗时业务）；监听地址、端口、backlog、连接容量与各项期限目前均为源码默认值，尚未提供命令行参数或配置文件入口。
