@@ -1,4 +1,4 @@
-# CppServer：LT epoll HTTP 学习项目
+# CppServer：LT epoll HTTP
 
 使用 C++17、Linux 非阻塞 socket、LT epoll 和异步日志库实现的基础 HTTP 服务器。
 监听 `127.0.0.1:8080`，提供 GET 文本响应，每个连接处理一次请求后关闭。
