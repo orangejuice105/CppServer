@@ -1,25 +1,157 @@
-# CppServer：LT epoll HTTP
+# CppServer
 
-使用 C++17、Linux 非阻塞 socket、LT epoll 和异步日志库实现的基础 HTTP 服务器。
-监听 `127.0.0.1:8080`，提供 GET 文本响应，每个连接处理一次请求后关闭。
+![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg)
+![Platform](https://img.shields.io/badge/Platform-Linux%20%2F%20WSL-lightgrey.svg)
+![I/O](https://img.shields.io/badge/I%2FO-epoll%20%28LT%29-green.svg)
+![Protocol](https://img.shields.io/badge/Protocol-HTTP%2F1.1-orange.svg)
 
-主线程通过事件循环推进连接的接收、发送和清理。日志库使用独立后台线程；线程池源码保留供后续学习，当前服务器没有创建线程池，也不链接线程池库。
+**CppServer** 是一个使用 C++17 编写、零第三方运行时依赖的 Linux 非阻塞 **HTTP/1.1 服务器**。服务端以单线程 **LT epoll** 事件循环驱动显式连接状态机（`Receiving` / `Sending` / `Draining`），通过 `signalfd` 将优雅退出纳入同一事件路径，并配套独立后台线程的异步滚动日志与链接期故障注入验收套件。
 
-当前已实现 1024 个受管理连接的容量限制、SIGINT/SIGTERM 优雅退出，以及不输出查询参数和请求头字段值的简要请求日志。
-accept 支持连接/网络错误分类，以及 EMFILE/ENFILE/ENOBUFS/ENOMEM 下的暂停接收和定时重试；连续可恢复错误达到 32 次也会暂停。日志时间转换失败时保留正文并使用 `time-unavailable` 占位。
-2026-11-16 的完整功能验收通过 16 组检查，其中 accept 恢复专项扩展到 39 项，覆盖连续错误退避、资源不足及恢复。独立 Release 性能测量保留 2026-11-15 的 16 次记录。当前版本定位为可复现、可继续扩展的 Linux 网络编程学习项目。
+---
 
-## 构建与运行
+## 为什么做 CppServer
 
-需要 Linux / WSL、C++17 编译器、CMake 3.13 或更新版本和系统线程库。
+在构建轻量 Linux 网络服务时，常见实现通常在两类权衡之间取舍：
 
+- **每连接一线程的阻塞模型**：代码直观，但在大量慢速或空闲连接下线程栈与上下文切换开销会迅速放大，连接超时、背压与优雅停机难以在同一控制面精确收口。
+- **重型网络框架与全功能服务器（如 Boost.Asio、Nginx）**：抽象层级深、外部依赖多，底层的短读短写、`accept` 资源耗尽退避、半关闭清理（Draining）以及信号退出边界往往被框架屏蔽，不便于直接观测和针对性故障注入。
+
+**CppServer** 用约 3,300 行完全自包含的 C++17 核心代码，在**零外部运行时依赖**（仅依赖 Linux 系统调用与 POSIX 线程库）的前提下聚焦三个工程目标：
+
+1. **显式可控的连接生命周期**：基于 `steady_clock` 期限与三态有限状态机推进每次收发，完整处理分段请求头、部分发送、发送背压超时与有界 `Draining`。
+2. **过载与异常下的确定性退避及优雅停机**：对 `accept` 错误分层分类并在资源耗尽或连续异常时暂停监听以保护存量连接；通过 `signalfd` 保证 `SIGINT` / `SIGTERM` 在有界等待窗口内收尾并释放全部文件描述符。
+3. **全路径可复现验证**：结合真实回环网络、`_GLIBCXX_ASSERTIONS` + UBSan、链接期 `--wrap` 系统调用故障注入与子进程真实 `RLIMIT_NOFILE` 耗尽，将边缘错误处理固化为一条命令可重复执行的回归套件。
+
+---
+
+## 实际效果
+
+- **全量 16 组自动化验收通过**（2026-11-16 回归快照，`full_acceptance=true`，详见 [tests/ACCEPT_BACKOFF_BASELINE.md](tests/ACCEPT_BACKOFF_BASELINE.md)）：覆盖 **122 项**原始 HTTP 字节用例、**39 项** `accept` 错误分类与退避恢复专项（含子进程 `RLIMIT_NOFILE=64` 真实耗尽并恢复）、**14 项**非阻塞收发与 `epoll` 状态切换检查、**8 项**致命错误 fd 泄漏验证、**3 项**日志时间降级检查，以及 1024 满额容量拒绝、真实 30s / 60s 期限超时与 `SIGINT` / `SIGTERM` 优雅退出。常规检查全程开启 `_GLIBCXX_ASSERTIONS` 与 UBSan（真实 fd 耗尽专项另采用独立 Release + assertions 构建），无编译警告与运行时诊断。
+- **脱敏且可降级的异步日志**：正常请求日志剥离查询参数与请求头字段值（不落盘 `Authorization`、`Cookie` 等敏感字段）；`localtime_r` 失败时以 `[time-unavailable]` 占位并保留日志正文；磁盘写入或滚动失败时自动回退至 `stderr`。
+- **本机短连接性能基线**（2026-11-15 快照，WSL2 Linux 6.6，AMD Ryzen 9 7940HX，`g++ 11.4.0` Release 构建，保留生产 `INFO` 异步文件日志、`listen` backlog=5 与单请求短连接策略；详见 [tests/RECOVERY_BASELINE.md](tests/RECOVERY_BASELINE.md) 与 [原始报告](tests/reports/epoll-performance-2026-11-15.json)）：
+
+| 测试场景 | 并发连接数 | 两次成功 QPS 范围 | P50 延迟范围 | P99 延迟范围 | 峰值 RSS / 备注 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `GET /health` | 1 | 2,380 ~ 2,397 | 0.37 ~ 0.38 ms | 0.79 ~ 0.80 ms | 3.50 MiB |
+| `GET /health` | 16 | 4,408 ~ 4,553 | 2.47 ~ 2.86 ms | 3.97 ~ 4.08 ms | 3.50 MiB |
+| `GET /health` | 64 | 4,028 ~ 4,122 | 6.04 ~ 6.21 ms | 10.55 ~ 12.16 ms | 3.75 MiB |
+| `GET /hello` | 64 | 4,062 ~ 4,128 | 6.60 ~ 6.86 ms | 11.00 ~ 11.50 ms | 3.75 MiB |
+| 256 个空闲连接干扰 + `/health` | 64 | 3,961 ~ 4,105 | 6.57 ~ 6.64 ms | 11.76 ~ 11.98 ms | 3.50 ~ 3.75 MiB |
+| 1024 个连接满额 + `/health` | 16 | 0（按预期拒绝） | — | — | 两次分别拒绝 20,930 / 20,219 次，释放名额后恢复 |
+
+> **测量口径说明**：14 次正常负载共校验 **179,282 个完整响应**、请求错误为 **0**；全部 16 次测量日志丢弃数为 **0**（队列峰值最大 48 / 10,000），各场景结束后 fd 均恢复至基线 7，单核服务端 CPU 占用 48.66% ~ 65.64%。延迟计入建连、完整响应、服务端 FIN 与本地连接清理；客户端（Python `asyncio`）与服务端同机回环运行且当前 `listen` backlog 为 5，结果仅反映短时本机基线而非服务器极限容量。2026-11-16 补齐 `accept` 连续错误退避改动后尚未重测该性能基准。
+
+---
+
+## 核心架构与关键设计
+
+```mermaid
+flowchart TB
+    Client["HTTP Clients (TCP 127.0.0.1:8080)"]
+    Sig["SIGINT / SIGTERM"]
+
+    subgraph MainThread["Main Thread (LT epoll Event Loop)"]
+        SFD["signalfd (Non-blocking Shutdown Signal)"]
+        EP["epoll_wait (100ms Tick + Deadline Scan)"]
+        SRV["TcpServer (Accept Backoff / 1024 Cap / Shutdown)"]
+        CONN["TcpConnection State Machine (Receiving / Sending / Draining)"]
+        HTTP["HTTP Pipeline (Parser / Router / Response)"]
+
+        SFD --> EP
+        EP --> SRV
+        SRV --> CONN
+        CONN <--> HTTP
+    end
+
+    subgraph LogThread["Background Logger Thread"]
+        LQ["Bounded Queue (10,000 msgs / Batch 100)"]
+        LF["Async File Writer + Size Rotation (10 MiB x 3)"]
+        LQ --> LF
+    end
+
+    Client <-->|"Non-blocking TCP"| SRV
+    Sig --> SFD
+    SRV -.->|"Async Log"| LQ
+    CONN -.->|"Redacted Request Summary"| LQ
+```
+
+### 1. LT `epoll`、显式三态连接机与有界 `Draining`
+- **连接推进与防截断**：监听与客户端 socket 均设为非阻塞，`connections` 按 fd 维护请求缓冲、响应缓冲、`sentBytes`、当前阶段与各项 `steady_clock` 截止时间。响应发完后不直接 `close()`，而是先执行 `shutdown(SHUT_WR)` 再切入 `Draining` 阶段，在 **100 ms 空闲 / 1 秒总时长 / 64 KiB 字节**三重预算内丢弃对端残留输入，尽可能避免内核直接回发 TCP RST 截断客户端尚未读完的响应，同时防止恶意或慢速对端无限占用连接槽位。
+- **独立期限防慢速攻击**：`Receiving` 阶段同时受 30 秒空闲期限与 60 秒固定请求头总期限约束（总期限不随零碎数据延长），并设置 8 KiB 请求头与 4 KiB 请求目标上限（能在请求行收完前确认超限时提前返回 414）；`Sending` 阶段使用 `MSG_NOSIGNAL` 避免 `SIGPIPE`，30 秒无发送进展即直接释放连接，不在已发送片段后追加错误响应。
+
+[![连接接入与 Receiving、Sending、Draining 状态流程图](docs/images/connection-lifecycle.png)](docs/images/connection-lifecycle.svg)
+
+*(点击图片可查看矢量 SVG 原图)*
+
+### 2. `accept` 错误分层、调用预算与资源耗尽退避
+- **防止 LT 模式空转饿死存量连接**：若进程 fd 耗尽（`EMFILE` / `ENFILE`）或内核缓冲/内存不足（`ENOBUFS` / `ENOMEM`），或者持续触发可恢复错误，LT `epoll` 会在每次循环重复通知监听 fd 可读并占满 CPU。
+- **预算与暂停恢复机制**：单次监听事件最多执行 **32 次 `accept`**（成功、失败与 `EINTR` 均计入）。瞬态网络/连接错误（如 `ECONNABORTED`、`ENETDOWN`、`EPROTO` 等）记录警告并跨事件累计，连续达 **32 次**或触发任一资源耗尽错误时，立即对监听 fd 执行 `EPOLL_CTL_DEL` 并暂停接收 **1 秒**（期间继续推进已有连接），到期后由事件循环重新登记监听；成功接收、`EAGAIN`/`EWOULDBLOCK` 或进入暂停后清零计数。未分类的致命错误（如 `EBADF`）或监听登记失败则进入致命清理路径，在函数返回前释放全部受管理客户端、监听与 epoll fd。
+- **应用层容量保护与日志限频**：受管理连接数（含 `Receiving`/`Sending`/`Draining`）上限为 **1024**；超额连接在 `accept` 后、登记 `epoll` 前即刻关闭，拒绝警告仅在第 1 次及累计每 100 次输出，避免满载时刷爆日志队列。
+
+### 3. `signalfd` 统一事件路径的确定性优雅退出
+- **消除异步信号重入风险**：`main()` 在初始化日志线程之前调用 `pthread_sigmask` 屏蔽 `SIGINT` 与 `SIGTERM`（后台日志线程自动继承掩码），随后创建非阻塞 `signalfd` 并注册进同一个 `epoll`。
+- **有界等待与确定性收尾**：读取到退出信号后，事件循环立即移除监听登记停止接入新连接（若已处于 `accept` 暂停态则不重复 `DEL` 且不再恢复），并设定一次性 **5 秒**退出期限（重复信号不延长）。等待期间继续推进已有连接，清空即提前收尾，超时则记录剩余数量并主动关闭；最终释放监听、epoll 与信号 fd，并在退出前经 `Logger` 析构等待后台线程刷完剩余队列。
+
+### 4. 严格 HTTP/1.x 校验、异步滚动日志与链接期故障注入
+- **协议校验与路由**：流式累积请求头至 `\r\n\r\n`，校验方法 token、原始目标字符与百分号编码，支持普通路径、`http` 绝对 URI、`CONNECT` 主机端口与 `OPTIONS *`；校验 `Host` 数量与格式（含方括号 IPv6）、`Content-Length` 与 `Transfer-Encoding` 语法及冲突，准确返回 `400` / `404` / `405`（附 `Allow: GET`） / `408` / `413` / `414` / `431` / `501` / `505`，并生成英文 UTC `Date`、`Content-Length` 与 `Connection: close`。
+- **无侵入故障注入验证**：生产默认构建仅链接 `main` 与 `logger`；验收构建通过 `CPPSERVER_BUILD_EPOLL_TEST_TOOLS=ON` 与 `-Wl,--wrap=*` 链接期包装 `accept`、`recv`、`send`、`epoll_ctl`、`epoll_wait`、`close` 与 `localtime_r`，在不污染生产主路径的前提下精确验证各类系统调用失败分支。
+
+<details>
+<summary>展开查看：默认配置参数与核心模块速查</summary>
+
+#### 默认运行参数（当前为源码内置默认值）
+
+| 配置项 | 当前值 | 定义位置 |
+| --- | --- | --- |
+| 监听地址与端口 | `127.0.0.1:8080` | `src/tcp_server.cpp` |
+| `listen` backlog | `5`（内核待接受队列，非总连接上限） | `src/tcp_server.cpp` |
+| 应用层连接容量上限 | `1024`（覆盖 Receiving / Sending / Draining） | `src/tcp_server.cpp` |
+| 容量拒绝告警限频 | 第 1 次及累计每 100 次记录 `WARN` | `src/tcp_server.cpp` |
+| 优雅退出等待期限 | 首次退出信号起 `5 s`（重复信号不延长） | `src/tcp_server.cpp` |
+| 单次 `epoll_wait` 最大事件数 / 超时 | `16` 条 / `100 ms` | `src/tcp_server.cpp` |
+| 单次监听事件 `accept` 上限 | `32` 次（含成功、失败与 `EINTR`） | `src/tcp_server.cpp` |
+| 连续可恢复 `accept` 错误阈值 / 暂停时长 | `32` 次（跨事件累计）/ 至少 `1 s` | `src/tcp_server.cpp` |
+| 接收空闲期限 / 请求头总期限 | `30 s`（收数顺延）/ `60 s`（固定不顺延） | `src/tcp_connection.cpp`、`src/tcp_server.cpp` |
+| 发送空闲期限 | `30 s`（部分发送成功后顺延） | `src/tcp_connection.cpp`、`src/tcp_server.cpp` |
+| 清理阶段预算（空闲 / 总时长 / 字节） | `100 ms` / `1 s` / `64 KiB`（任一耗尽即结束） | `src/tcp_connection.cpp` |
+| 请求头 / 请求目标 / 请求体上限 | `8192 B` / `4096 B` / `0 B` | `src/tcp_connection.cpp` |
+| 日志最低级别 | `INFO`（`LoggerConfig` 默认 `DEBUG`，入口覆写） | `src/main.cpp` |
+| 日志队列容量 / 消费批大小 / 文件滚动 | `10000` 条 / `100` 条 / 单文件 `10 MiB` 保留 3 个归档 | `include/logger.h` |
+
+#### 核心模块分工
+
+| 模块 | 职责 |
+| --- | --- |
+| `src/main.cpp` | 屏蔽退出信号、初始化日志器、创建并持有 `signalfd`、调用服务器入口 |
+| `include/tcp_server.h`、`src/tcp_server.cpp` | 监听、`epoll` 事件循环、`accept` 退避、1024 容量限制、期限扫描、优雅退出与致命清理 |
+| `include/tcp_connection.h`、`src/tcp_connection.cpp` | 连接三态推进、非阻塞收发、错误响应构造、期限检查与有界 `Draining` |
+| `include/http_request.h`、`src/http_request.cpp` | 请求行与请求头解析、`Host` / `Content-Length` / `Transfer-Encoding` 严格校验 |
+| `include/http_router.h`、`src/http_router.cpp` | 方法校验与路径分发（`/hello`、`/health`） |
+| `include/http_response.h`、`src/http_response.cpp` | UTC `Date` 生成、状态行、响应头与正文组装 |
+| `include/logger.h`、`src/logger.cpp` | 有界队列异步日志、时间降级占位、按大小滚动与 `stderr` 故障回退 |
+| `tests/` | 16 组验收脚本、122 条 HTTP 原始字节用例、故障注入探针与 Release 压测脚本 |
+
+</details>
+
+---
+
+## 快速开始
+
+### 环境要求
+- Linux / WSL，支持 C++17 的编译器（如 `g++ >= 11`），CMake >= 3.13，POSIX 线程库
+
+### 编译与启动
 ```bash
-cmake -S . -B build
-cmake --build build -j 4
+git clone https://github.com/orangejuice105/CppServer.git
+cd CppServer
+
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
 ./build/main
 ```
 
-另开终端验证：
+### 接口验证
+另开终端发送 HTTP/1.1 请求：
 
 ```bash
 curl --http1.1 -i --max-time 3 http://127.0.0.1:8080/hello
@@ -28,192 +160,62 @@ curl --http1.1 -i --max-time 3 http://127.0.0.1:8080/missing
 curl --http1.1 -i --max-time 3 'http://127.0.0.1:8080/hello?name=Tom'
 ```
 
-| 路径 | 状态 | 正文 | 正文字节数 |
-| --- | --- | --- | --- |
-| `/hello` | 200 OK | `Hello,HTTP!` 加换行 | 12 |
-| `/health` | 200 OK | `OK` 加换行 | 3 |
-| `/missing` | 404 Not Found | `Not Found` 加换行 | 10 |
-| `/hello?name=Tom` | 200 OK | `Hello,HTTP!` 加换行 | 12 |
+| 路径 | 状态 | 响应正文 | 正文字节数 |
+| --- | --- | --- | ---: |
+| `/hello` | `200 OK` | `Hello,HTTP!\n` | 12 |
+| `/health` | `200 OK` | `OK\n` | 3 |
+| `/missing` | `404 Not Found` | `Not Found\n` | 10 |
+| `/hello?name=Tom` | `200 OK` | `Hello,HTTP!\n` | 12 |
 
-在服务器终端按 `Ctrl+C`，或向服务器进程发送 `SIGTERM`，进入优雅退出：
-
-1. 从 epoll 删除监听登记，停止接收新连接。
-2. 继续推进已有连接的接收、发送和清理，最多给予 5 秒等待时间。
-3. 连接提前全部结束时立即收尾；到达期限时记录剩余数量并主动关闭，再释放监听、epoll 和信号 fd。
-4. 正常退出经过日志库析构，等待后台线程处理剩余日志并关闭文件。
-
-重复退出信号不会延长 5 秒期限。该期限约束已有连接的等待阶段，事件循环扫描、线程调度和日志收尾会影响最终退出时间。
-等待期间监听 socket 尚未关闭，客户端的 TCP 握手仍可能成功，但新连接不会进入应用处理流程。
-
-## 事件循环和连接状态
-
-从上到下阅读。右侧分支表示容量拒绝或连接出错后的处理；accept 错误分类和重试规则见下方说明。
-
-[![连接接入与 Receiving、Sending、Draining 状态流程图](docs/images/connection-lifecycle.png)](docs/images/connection-lifecycle.svg)
-
-点击图片可查看矢量原图。
-
-- 监听和客户端 socket 都设置为非阻塞。LT 模式下，尚未处理完的就绪条件会继续触发通知。
-- `connections` 按 fd 保存请求、响应、发送进度、阶段及截止时间，供后续事件继续处理。
-- 接收阶段关注 `EPOLLIN`；发送阶段关注 `EPOLLOUT`，部分发送后从 `sentBytes` 继续；清理阶段重新关注 `EPOLLIN`。
-- `EAGAIN/EWOULDBLOCK` 表示暂时没有进展，交还事件循环；`EINTR` 重试时仍检查期限。
-- accept 的连接/网络错误记录警告，连续次数不足上限时结束本轮接收；EINTR 在本轮调用预算内重试。连续可恢复错误达到 32 次，或出现 EMFILE/ENFILE/ENOBUFS/ENOMEM 时，删除监听登记，一秒后尝试重新登记。成功接收、EAGAIN/EWOULDBLOCK 或进入暂停后清零连续错误计数；暂停期间继续处理已有客户端，退出期间不再恢复接收。
-- 事件循环在处理本批事件后扫描期限，使没有新事件的连接也能结束等待。严重错误退出前，先释放全部已管理的客户端，再关闭监听和 epoll。
-- `main()` 在创建日志线程前屏蔽 SIGINT/SIGTERM，再创建非阻塞 signalfd 并交给事件循环监听。退出请求以可读事件进入同一条事件处理路径。
-- 停止状态只设置一次退出截止时间。等待期间已有客户端继续按 Receiving、Sending、Draining 三个阶段处理。
-
-## 默认配置
-
-| 配置 | 当前值 | 位置 |
-| --- | --- | --- |
-| 监听地址 | `127.0.0.1:8080` | `src/tcp_server.cpp` |
-| listen 等待队列参数 | 5；不是已接收连接总数限制 | `src/tcp_server.cpp` |
-| 应用层连接容量 | 1024；包含 Receiving、Sending 和 Draining | `src/tcp_server.cpp` |
-| 容量拒绝日志 | 第 1 次及累计每 100 次记录 WARN | `src/tcp_server.cpp` |
-| 优雅退出等待期限 | 第一次退出信号起 5 秒；重复信号不延长 | `src/tcp_server.cpp` |
-| 单次最多取回的就绪事件 | 16 | `src/tcp_server.cpp` |
-| 单次监听事件最多调用 accept | 32；成功、失败和 EINTR 都计入 | `src/tcp_server.cpp` |
-| 连续可恢复 accept 错误上限 | 32；跨监听事件累计，达到后暂停接收 | `src/tcp_server.cpp` |
-| epoll_wait 最长等待 | 100 ms | `src/tcp_server.cpp` |
-| accept 暂停重试间隔 | 至少 1 秒，达到期限后由事件循环重新登记监听 fd | `src/tcp_server.cpp` |
-| 接收空闲期限 | 30 秒；成功收到数据后更新 | `src/tcp_connection.cpp`、`src/tcp_server.cpp` |
-| 请求头接收总期限 | 接收并初始化连接起 60 秒；不随数据延长 | 同上 |
-| 发送空闲期限 | 进入 Sending 起 30 秒；部分发送成功后更新 | 同上 |
-| 清理空闲期限 | 100 ms；收到待丢弃数据后更新 | `src/tcp_connection.cpp` |
-| 清理总期限和字节预算 | 1 秒、64 KiB，任一耗尽就结束 | `src/tcp_connection.cpp` |
-| 请求头总上限 | 8192 字节，包含请求行及结束空行 | `src/tcp_connection.cpp` |
-| 请求目标上限 | 4096 字节，包含查询参数 | `src/tcp_connection.cpp` |
-| 请求正文长度上限 | 0 | `src/tcp_connection.cpp` |
-| 日志最低级别 | INFO | `src/main.cpp` |
-| 日志共享队列容量 / 批大小 | 10000 条 / 100 条 | `include/logger.h` |
-| 日志滚动 | 单文件 10 MiB，最多 3 个归档文件 | `include/logger.h` |
-
-所有期限使用 `steady_clock`。当前通过扫描检查期限，处理时刻会受到线程调度和当前批次处理耗时影响。
-60 秒仅限制请求头接收阶段；发送和清理使用各自的期限，没有覆盖接收至响应完成全过程的统一总时限。
-应用层容量检查发生在 accept 成功后、客户端登记和保存之前。满额时立即关闭新 fd；旧线程池队列容量不参与连接管理。
-地址、端口、backlog、容量和各项期限目前仍是源码中的默认值，尚无命令行或配置文件入口。
-
-## HTTP 行为
-
-- 累积分段请求，以 `\r\n\r\n` 判断请求头结束，不把一次 `recv()` 当作完整请求。
-- 解析方法、原始请求目标和版本；校验方法 token、目标字符、百分号编码及目标形式。
-- 解析普通路径、http 绝对 URI、CONNECT 主机与端口及 OPTIONS 星号目标；路由根据提取的路径匹配，忽略查询参数。
-- 字段名转为小写，去掉字段值两端的空格和制表符，保留顺序及重复字段。
-- 校验 Host 的数量和内容，包括端口、reg-name、方括号 IPv6 等。HTTP/1.1 要求一个 Host，HTTP/1.0 允许省略，重复 Host 拒绝。
-- Content-Length 必须为数字且不重复；合法非零长度返回 413，因为当前不接收请求正文。
-- 解析 Transfer-Encoding 的列表、参数、引号及转义；要求 chunked 唯一并位于末尾。与 Content-Length 同时出现或用于 HTTP/1.0 时拒绝；语法通过后仍返回 501，因为尚无正文解码器。
-- GET 用于实际路由；已知但不允许的方法返回 405 和 `Allow: GET`，未知合法方法返回 501。HEAD 的错误响应不发送正文，当前省略 Content-Length。
-- 接受语法合法的 HTTP/1.x；HTTP/1.0 使用 1.0 响应，其余使用 1.1 响应；其他主版本返回 505。
-- 解析失败返回 400，未知路径返回 404。目标超限返回 414，能够提前确认时在请求行完整前拒绝。
-- 请求头超限、接收超时或提前 EOF 时，根据已有请求行条件尝试准备 431、408 或 400；没有可用请求行时直接释放连接。
-- 响应模块生成状态行、Date、Content-Type、Content-Length 和 `Connection: close`。正文长度按字节计算，Date 为英文 UTC 日期，生成失败时省略。
-- 非阻塞发送处理部分发送、EINTR、EAGAIN 和等待超时，使用 `MSG_NOSIGNAL`。发送超时直接释放连接，不在已发送的响应后追加新错误响应。
-- 响应发完后先 `shutdown(SHUT_WR)`，再有界清理剩余输入，最后关闭连接。达到清理预算时可能出现 TCP RST，不保证任意过量输入都以 FIN 结束。
-- 日志记录启动、连接、请求和错误，系统调用失败后保存对应 errno；支持异步写入和按大小滚动。正常请求摘要包含方法、去掉查询参数的路径、版本和 fd，不输出完整请求目标或请求头字段值。
-
-## 重复运行验收
-
-除构建工具外，只需 Python 3 标准库。在项目目录运行：
-
-```bash
-python3 tests/run_epoll_checks.py --report tests/reports/epoll-latest.json
-```
-
-容量组需要同时持有 1024 个客户端及额外描述符，建议测试进程的 fd 软上限至少为 2048。可用 `ulimit -Sn`、`ulimit -Hn` 查看软硬上限；测试服务器会继承该限制。
-
-默认在独立临时目录重新构建，开启 `_GLIBCXX_ASSERTIONS` 和 UBSan，运行全部 16 组检查。
-真实 fd 耗尽场景另用独立 Release + assertions 构建，避免检测运行库自身需要额外 fd 的影响；具体对照和边界见测试说明。
-30 秒接收、发送空闲期限和 60 秒请求头总期限均真实等待，超时分组并行执行。
-测试使用临时回环端口，不要求停止用户在 8080 上的服务，只关闭测试自己创建的连接和进程。
-
-```bash
-python3 tests/run_epoll_checks.py --skip-timeouts
-python3 tests/run_epoll_checks.py --only concurrency
-```
-
-跳过超时或只选部分分组时不算完整验收。原有 122 项 HTTP 字节用例之外，当前验收还覆盖连接容量、敏感日志、真实信号退出和重复信号等场景。
-覆盖范围、故障注入和大响应测试的具体边界见 [tests/README.md](tests/README.md)，当前完整验收记录见 [tests/ACCEPT_BACKOFF_BASELINE.md](tests/ACCEPT_BACKOFF_BASELINE.md)，原始结果见 [功能报告](tests/reports/epoll-accept-backoff-2026-11-16.json)。
-
-## 本机性能基线
-
-```bash
-python3 tests/run_epoll_benchmark.py --report tests/reports/epoll-performance-latest.json
-```
-
-脚本独立构建 Release 版本，对 `/health`、`/hello` 运行 1、16、64 并发短连接，并补充等待连接和满容量场景。默认每次预热 0.5 秒、发压 3 秒、重复两次；保留 INFO 异步文件日志及生产收发策略。
-
-2026-11-15 在 AMD Ryzen 9 7940HX 的 Linux / WSL 回环网络上测得：
-
-| 场景 | 并发请求数 | 两次成功 QPS 范围 | 两次 p99 延迟范围 |
-| --- | ---: | ---: | ---: |
-| `/health` | 64 | 4028～4122 | 10.55～12.16 ms |
-| `/hello` | 64 | 4062～4128 | 11.00～11.50 ms |
-| 256 个等待连接下请求 `/health` | 64 | 3961～4105 | 11.76～11.98 ms |
-
-正常测量共校验 179282 个完整响应，请求错误为 0。全部 16 次测量的日志丢弃数均为 0；各场景结束后 fd 恢复基线。
-1024 个名额已满的两次测量均按预期拒绝新请求，拒绝不计入成功 QPS；释放名额后健康请求恢复正常。
-
-延迟包含建连、完整响应、服务器 FIN 和本地连接清理，吞吐量也计入最后一批在途请求完成所需的时间。
-客户端与服务器同机运行，Python asyncio 发压端及当前 backlog 可能限制负载。这是短时本机基线，尚未测出服务器极限或验证长期生产容量。
-完整参数、CPU/RSS/fd、日志统计和源码哈希见 [本轮记录](tests/RECOVERY_BASELINE.md) 及 [原始报告](tests/reports/epoll-performance-2026-11-15.json)。历史性能记录保留在 [tests/PERFORMANCE_BASELINE.md](tests/PERFORMANCE_BASELINE.md)。
-上述性能结果对应 2026-11-15 的输入快照；本轮 accept 错误处理修改后尚未重测性能。
-
-## 模块结构
-
-| 模块 | 职责 |
-| --- | --- |
-| `src/main.cpp` | 准备退出信号、初始化日志、创建并持有 signalfd，调用服务器入口 |
-| `include/tcp_server.h`、`src/tcp_server.cpp` | 监听、epoll 登记与分发、连接容量、期限扫描、优雅退出和最终资源释放 |
-| `include/tcp_connection.h`、`src/tcp_connection.cpp` | 连接状态、非阻塞收发、请求处理、期限检查和有界清理 |
-| `include/http_request.h`、`src/http_request.cpp` | 请求行和字段解析、Host、长度及传输编码校验 |
-| `include/http_router.h`、`src/http_router.cpp` | 方法与路径选择 |
-| `include/http_response.h`、`src/http_response.cpp` | HTTP 日期、状态行、响应头及正文组装 |
-| `include/logger.h`、`src/logger.cpp` | 异步日志及文件滚动 |
-| `include/thread_pool.h`、`src/thread_pool.cpp` | 保留的线程池库；当前网络入口未使用 |
-| `tests/run_epoll_checks.py`、`tests/http_test_support.py` | 当前验收入口及共享收发、响应断言工具 |
-| `tests/epoll_hardening_checks.py` | 容量、日志隐私和优雅退出检查 |
-| `tests/accept_recovery_checks.py`、`tests/logger_time_checks.cpp` | accept 分类、资源不足暂停与恢复、真实 fd 耗尽，以及日志时间失败与恢复检查 |
-| `tests/run_epoll_benchmark.py` | Release 短连接性能测试、资源统计及环境记录 |
-| `tests/logger_stats_probe.cpp` | 测试时在生产事件循环返回后导出日志统计 |
-| `tests/http_cases.json` | 122 个原始 HTTP 字节用例及预期响应 |
-| `tests/epoll_*.cpp`、`tests/socket_test_shim.cpp` | 默认关闭的测试探针、端口映射及显式故障注入 |
-| `tests/history/` | 旧 Echo、请求头接收及阻塞式 HTTP 测试归档 |
-
-正常构建只生成服务器及日志依赖。需要单独学习线程池或非阻塞接收实验时：
-
-```bash
-cmake --build build --target thread_pool
-cmake --build build --target nonblocking_recv
-```
-
-验收脚本通过 `CPPSERVER_BUILD_EPOLL_TEST_TOOLS=ON` 启用测试目标，正常运行不需要开启。
-
-## 查看日志
-
-日志相对于进程启动目录写入 `server.log`。从项目目录运行 `./build/main` 后：
+### 优雅退出与查看日志
+在服务端终端按 `Ctrl+C` 或向进程发送 `SIGTERM` 即可触发优雅退出。日志默认相对于进程启动目录写入 `server.log`：
 
 ```bash
 tail -n 30 server.log
 ```
 
-若先进入 `build` 再执行 `./main`，则查看 `build/server.log`。
-日志附带时间、级别、线程编号和源码位置；fd 会被复用，不能作为永久连接身份。
-本地时间转换失败时，时间字段显示 `[time-unavailable]`，该条日志的级别、正文及源码位置仍然保留。
-日志库初始化失败输出到终端，日志队列满时会丢弃新消息。
-当前请求摘要示例：
+日志记录时间（转换失败时显示 `[time-unavailable]`）、级别、线程 ID 与源码位置，正常请求摘要不记录查询参数与请求头值：
 
 ```text
 方法=GET,路径=/hello,版本=HTTP/1.1,fd=7
 ```
 
-响应状态码、请求耗时及稳定的连接编号尚未加入统一访问日志；日志丢弃计数和队列峰值目前由性能测试探针导出，主程序尚未定期报告。
+---
 
-## 阶段范围
+## 测试与基准复现
 
-当前 LT epoll 版本提供 GET 文本服务、错误处理、连接期限、应用层连接容量、优雅退出和可重复的功能及性能测试。
-未实现非零长度请求正文、chunked 解码、成功的 HEAD、keep-alive、pipelining、静态文件服务、TLS 或长期压力测试。
-ET 模式、更完整的 Reactor 封装以及把耗时业务交给线程池，留作后续学习阶段。
+验收与压测脚本仅依赖 Python 3 标准库，会在独立临时目录重新构建并使用临时回环端口，不干扰 `8080` 端口。由于 `capacity` 分组会同时持有 1024 条连接及额外描述符，运行全量验收前建议确认 `ulimit -Sn` 至少为 `2048`。
 
-应用层 1024 容量限制不能替代操作系统 fd 上限。当前遇到 EMFILE/ENFILE/ENOBUFS/ENOMEM 会暂停接收并定时重试；这不会提高系统资源上限，也不保证等待队列中的任意客户端都能及时接入。连续可恢复错误也有暂停退避；其他未分类的 accept 错误和监听登记操作失败仍按服务器级错误清理并退出。
+```bash
+# 运行全部 16 组验收（默认开启 _GLIBCXX_ASSERTIONS + UBSan；含真实 30s/60s 超时等待，约 1~2 分钟）
+python3 tests/run_epoll_checks.py --report tests/reports/epoll-latest.json
 
-后续工程改进重点包括集中配置、访问日志补全，以及用 RAII 简化描述符所有权和错误清理。
+# 快速回归（跳过超时分组）或单独运行指定分组（报告中 full_acceptance 为 false）
+python3 tests/run_epoll_checks.py --skip-timeouts
+python3 tests/run_epoll_checks.py --only accept-recovery
+
+# 运行独立 Release 短连接性能基线测量
+python3 tests/run_epoll_benchmark.py --report tests/reports/epoll-performance-latest.json
+```
+
+> 仓库中 `thread_pool`（`src/thread_pool.cpp`）与 `nonblocking_recv`（`experiments/nonblocking_recv.cpp`）标记为 `EXCLUDE_FROM_ALL`，不参与默认构建；如需单独编译可执行 `cmake --build build --target thread_pool` 或 `--target nonblocking_recv`。
+
+---
+
+## 当前边界与非目标
+
+为了保持网络内核清晰、状态边界可验证，当前版本刻意限定了如下范围：
+
+- **HTTP 协议子集**：聚焦短连接 `GET` 文本服务与严格请求头校验，暂不支持非零长度请求正文、chunked 正文解码、成功语义的 `HEAD`、HTTP/1.1 Keep-Alive、Pipelining、静态文件服务与 TLS。
+- **单线程事件循环与硬编码配置**：网络收发运行在单线程 LT `epoll` 循环中（未启用 ET 模式，也未接入线程池分发耗时业务）；监听地址、端口、backlog、连接容量与各项期限目前均为源码默认值，尚未提供命令行参数或配置文件入口。
+- **系统限制与关闭语义边界**：应用层 1024 容量上限不能替代操作系统 fd 上限，`accept` 退避不会提高系统资源配额，也不保证等待队列中的客户端都能及时接入；优雅退出 5 秒窗口期间监听 socket 尚未关闭，内核已完成 TCP 握手的连接不会进入应用层处理；`Draining` 耗尽 1 秒或 64 KiB 预算时可能触发 TCP RST。
+- **可观测性与验证边界**：请求摘要尚未包含响应状态码、处理耗时与独立于复用的连接 ID，日志丢弃数与队列峰值目前仅在测试探针导出而未由主进程定期上报；尚未开展 ThreadSanitizer、跨机长稳压测与生产容量标定。
+
+---
+
+## 文档索引
+
+- [验收套件说明](tests/README.md) — 16 组功能检查覆盖范围、故障注入方式与测试边界
+- [完整功能验收基线（2026-11-16）](tests/ACCEPT_BACKOFF_BASELINE.md) — 16 组全量验收及 39 项 `accept` 退避恢复记录（[原始 JSON](tests/reports/epoll-accept-backoff-2026-11-16.json)）
+- [性能基线与恢复验证记录（2026-11-15）](tests/RECOVERY_BASELINE.md) — Release 短连接性能明细、CPU/RSS/fd 统计及 GCC 11 UBSan 与 fd 耗尽对照分析（[原始 JSON](tests/reports/epoll-performance-2026-11-15.json)）
+- [历史阶段测试归档](tests/history/README.md) — 早期 Echo 与阻塞式 HTTP 阶段脚本说明
